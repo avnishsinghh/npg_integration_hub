@@ -21,6 +21,22 @@ environment variable, in which case the `--db-url` option can be omitted. A
 value given with `--db-url` takes precedence over the environment variable.
 One of the two must be provided.
 
+The outcomes can be restricted to a lane with `--position`, or to a plex of a
+lane with `--position` and `--tag-index`. The latter also returns merged
+entities that contain the plex.
+
+```
+python -m npg_integration_hub.qc.final_qc --id-run 45678 --position 1 --tag-index 3
+```
+
+Alternatively, give one or more composition digests instead of a run. Every
+composition found is reported, including subsets and whole indexed lanes;
+digests that are not in the database are logged and left out.
+
+```
+python -m npg_integration_hub.qc.final_qc --digest <digest1> --digest <digest2>
+```
+
 ```
 export NPGQC_DB_URL=mysql+pymysql://...
 python -m npg_integration_hub.qc.final_qc --id-run 45678

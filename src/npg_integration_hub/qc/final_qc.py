@@ -440,6 +440,7 @@ def compositions_for_run(
     session: Session,
     id_run: int,
     position: int | None = None,
+    tag_index: int | None = None,
     include_subsets: bool = False,
 ) -> dict[str, list[Component]]:
     """Builds the digests argument of FinalQCOutcomes for the compositions
@@ -458,9 +459,15 @@ def compositions_for_run(
       position :
         Optional lane number, restricts the compositions to those with
         a component from this lane.
+      tag_index :
+        Optional tag index, requires position. Restricts the compositions
+        to those with a component for this plex of the lane, ie 45678:1:3.
+        Whole-lane entities have no tag index, so they are left out.
       include_subsets :
         If True, compositions of sequence subsets are included.
     """
+    if tag_index is not None and position is None:
+        raise ValueError("position is required if tag_index is given")
     statement = (
         select(SeqComposition)
         .join(SeqComposition.seq_component_composition)
@@ -476,6 +483,8 @@ def compositions_for_run(
     )
     if position is not None:
         statement = statement.where(SeqComponent.position == position)
+    if tag_index is not None:
+        statement = statement.where(SeqComponent.tag_index == tag_index)
     compositions = session.scalars(statement).all()
     digests = {comp.digest: components_of(comp) for comp in compositions}
     if not include_subsets:
@@ -491,6 +500,7 @@ def final_qc_for_run(
     session: Session,
     id_run: int,
     position: int | None = None,
+    tag_index: int | None = None,
     include_subsets: bool = False,
     include_indexed_lanes: bool = False,
 ) -> dict[str, dict]:
@@ -499,7 +509,8 @@ def final_qc_for_run(
     Each digest is mapped to a dictionary with the components of the
     composition and the outcomes from FinalQCOutcomes.retrieve_outcomes.
     Compositions of sequence subsets are left out unless include_subsets
-    is True, see compositions_for_run.
+    is True. The compositions can be restricted to a lane or a plex of
+    a lane with position and tag_index, see compositions_for_run.
 
     As in npg_warehouse::loader::illumina::product, entities for whole
     indexed lanes are not end products and are left out unless
@@ -510,7 +521,9 @@ def final_qc_for_run(
     Indexed lanes are still given to FinalQCOutcomes, as in Perl, so
     their sequencing outcomes are cached.
     """
-    digests = compositions_for_run(session, id_run, position, include_subsets)
+    digests = compositions_for_run(
+        session, id_run, position, tag_index, include_subsets
+    )
     fqc = FinalQCOutcomes(session, digests)
     fqc.retrieve()
 
@@ -531,12 +544,65 @@ def final_qc_for_run(
             )
         }
 
+    return _report(fqc, products)
+
+
+def compositions_for_digests(
+    session: Session, digests: Iterable[str]
+) -> dict[str, list[Component]]:
+    """Builds the digests argument of FinalQCOutcomes for the compositions
+    with the given digests.
+
+    Digests that are not in the QC database are logged and left out, since
+    their components are unknown. The digests are returned in the order
+    given, without duplicates.
+    """
+    wanted = list(dict.fromkeys(digests))
+    found: dict[str, list[Component]] = {}
+    for chunk in _chunks(wanted):
+        statement = (
+            select(SeqComposition)
+            .where(SeqComposition.digest.in_(chunk))
+            .options(
+                selectinload(SeqComposition.seq_component_composition).joinedload(
+                    SeqComponentComposition.seq_component
+                )
+            )
+        )
+        for comp in session.scalars(statement).all():
+            found[comp.digest] = components_of(comp)
+
+    missing = [d for d in wanted if d not in found]
+    if missing:
+        logger.warning("Compositions not found in the QC database: %s", missing)
+    return {d: found[d] for d in wanted if d in found}
+
+
+def final_qc_for_digests(session: Session, digests: Iterable[str]) -> dict[str, dict]:
+    """Returns final QC outcomes for the compositions with the given digests.
+
+    The result has the same format as the result of final_qc_for_run.
+    Every composition found is reported, whether it is a subset or a
+    whole indexed lane or not, since it was asked for explicitly. Digests
+    that are not in the QC database are left out, see
+    compositions_for_digests.
+    """
+    compositions = compositions_for_digests(session, digests)
+    fqc = FinalQCOutcomes(session, compositions)
+    fqc.retrieve()
+    return _report(fqc, compositions)
+
+
+def _report(
+    fqc: FinalQCOutcomes, compositions: Mapping[str, Sequence[Component]]
+) -> dict[str, dict]:
+    """Maps each digest to its components and final QC outcomes."""
     return {
         digest: {
             "components": [c._asdict() for c in components],
             **fqc.retrieve_outcomes(digest),
         }
-        for digest, components in products.items()
+        for digest, components in compositions.items()
     }
 
 
@@ -657,7 +723,8 @@ def lanes_with_decoded_tags(session: Session, digests: Sequence[str]) -> set[str
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Print final QC outcomes for the compositions of a run as JSON.",
+        description="Print final QC outcomes for the compositions of a run, "
+        "or for compositions given by their digests, as JSON.",
     )
     parser.add_argument(
         "--db-url",
@@ -665,8 +732,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="SQLAlchemy URL for the NPG QC database, "
         f"defaults to the value of {DB_URL_VAR}",
     )
-    parser.add_argument("--id-run", type=int, required=True, help="NPG run ID")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--id-run", type=int, help="NPG run ID")
+    target.add_argument(
+        "--digest",
+        action="append",
+        dest="digests",
+        metavar="DIGEST",
+        help="Composition digest, can be repeated",
+    )
     parser.add_argument("--position", type=int, help="Optional lane number")
+    parser.add_argument(
+        "--tag-index", type=int, help="Optional tag index, requires --position"
+    )
     parser.add_argument(
         "--include-subsets",
         action="store_true",
@@ -681,18 +759,34 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.db_url:
         parser.error(f"--db-url is required if {DB_URL_VAR} is not set")
+    if args.tag_index is not None and args.position is None:
+        parser.error("--position is required if --tag-index is given")
+    if args.digests and (
+        args.position is not None
+        or args.tag_index is not None
+        or args.include_subsets
+        or args.include_indexed_lanes
+    ):
+        parser.error(
+            "--position, --tag-index, --include-subsets and "
+            "--include-indexed-lanes can only be used with --id-run"
+        )
 
     logging.basicConfig(level=logging.WARNING)
     engine = read_only_engine(args.db_url)
     try:
         with Session(engine) as session:
-            result = final_qc_for_run(
-                session,
-                args.id_run,
-                args.position,
-                include_subsets=args.include_subsets,
-                include_indexed_lanes=args.include_indexed_lanes,
-            )
+            if args.digests:
+                result = final_qc_for_digests(session, args.digests)
+            else:
+                result = final_qc_for_run(
+                    session,
+                    args.id_run,
+                    args.position,
+                    args.tag_index,
+                    include_subsets=args.include_subsets,
+                    include_indexed_lanes=args.include_indexed_lanes,
+                )
     finally:
         engine.dispose()
 

@@ -42,7 +42,9 @@ from pytest import mark as m
 from npg_integration_hub.qc.final_qc import (
     Component,
     FinalQCOutcomes,
+    compositions_for_digests,
     compositions_for_run,
+    final_qc_for_digests,
     final_qc_for_run,
     main,
     tag_decode_stats_decode_percent,
@@ -889,6 +891,111 @@ class TestRun:
             ],
             **_outcomes(1, None, None, qc_user=1),
         }
+
+    @m.it("Finds the compositions of a plex if a tag index is given")
+    def test_compositions_for_plex(self, session):
+        merged = _digest(Component(ID_RUN, 1, 3), Component(ID_RUN, 2, 3))
+        _add_composition(
+            session, merged, [Component(ID_RUN, 1, 3), Component(ID_RUN, 2, 3)]
+        )
+        digests = compositions_for_run(session, ID_RUN, 1, 3)
+        assert list(digests) == [PLEX_DIGEST, merged]
+
+    @m.it("Treats tag index 0 as a tag index, not as no tag index")
+    def test_compositions_for_tag_zero(self, session):
+        tag_zero = _digest(Component(ID_RUN, 1, 0))
+        _add_composition(session, tag_zero, [Component(ID_RUN, 1, 0)])
+        assert list(compositions_for_run(session, ID_RUN, 1, 0)) == [tag_zero]
+
+    @m.it("Requires a position if a tag index is given")
+    def test_tag_index_without_position(self, session):
+        with pytest.raises(ValueError, match="position is required"):
+            compositions_for_run(session, ID_RUN, tag_index=3)
+
+    @m.it("Returns the same outcomes for a plex as for the whole run")
+    def test_final_qc_for_plex(self, session):
+        result = final_qc_for_run(session, ID_RUN, 2, 4)
+        assert result == {
+            PLEX_L2_T4_DIGEST: final_qc_for_run(session, ID_RUN)[PLEX_L2_T4_DIGEST]
+        }
+
+    @m.it("Prints outcomes for a plex from the command line")
+    def test_main_tag_index(self, loaded_engine, capsys):
+        url = loaded_engine.url.render_as_string(hide_password=False)
+        argv = ["--db-url", url, "--id-run", str(ID_RUN), "--position", "1"]
+        assert main([*argv, "--tag-index", "3"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert list(result) == [PLEX_DIGEST]
+
+    @m.it("Rejects a tag index without a position on the command line")
+    def test_main_tag_index_without_position(self, capsys):
+        with pytest.raises(SystemExit):
+            main(["--db-url", "mysql+pymysql://", "--id-run", "1", "--tag-index", "3"])
+        assert "--position is required" in capsys.readouterr().err
+
+    @m.it("Finds compositions by digest, in the order given")
+    def test_compositions_for_digests(self, session):
+        digests = compositions_for_digests(
+            session, [PLEX_L2_T4_DIGEST, LANE_DIGEST, PLEX_L2_T4_DIGEST]
+        )
+        assert digests == {
+            PLEX_L2_T4_DIGEST: FIXTURE_DIGESTS[PLEX_L2_T4_DIGEST],
+            LANE_DIGEST: FIXTURE_DIGESTS[LANE_DIGEST],
+        }
+        assert list(digests) == [PLEX_L2_T4_DIGEST, LANE_DIGEST]
+
+    @m.it("Leaves out and logs digests that are not in the database")
+    def test_compositions_for_unknown_digest(self, session, caplog):
+        unknown = "0" * 64
+        with caplog.at_level(logging.WARNING, logger="npg_integration_hub.qc.final_qc"):
+            digests = compositions_for_digests(session, [unknown, PLEX_DIGEST])
+        assert list(digests) == [PLEX_DIGEST]
+        assert unknown in caplog.text
+
+    @m.it("Returns the same outcomes by digest as for the whole run")
+    def test_final_qc_for_digests(self, session):
+        by_run = final_qc_for_run(session, ID_RUN)
+        result = final_qc_for_digests(session, [PLEX_DIGEST, LANE_DIGEST])
+        assert result == {d: by_run[d] for d in (PLEX_DIGEST, LANE_DIGEST)}
+
+    @m.it("Reports a whole indexed lane or a subset if its digest is given")
+    def test_final_qc_for_digests_not_filtered(self, session):
+        lane1 = "8" * 64  # lane 1 has plexes in the fixtures
+        phix = "9" * 64
+        _add_composition(session, lane1, [Component(ID_RUN, 1)])
+        _add_composition(session, phix, [Component(ID_RUN, 1, 3, "phix")])
+        assert lane1 not in final_qc_for_run(session, ID_RUN)
+        assert list(final_qc_for_digests(session, [lane1, phix])) == [lane1, phix]
+
+    @m.it("Prints outcomes for digests from the command line")
+    def test_main_digests(self, loaded_engine, capsys):
+        url = loaded_engine.url.render_as_string(hide_password=False)
+        argv = ["--db-url", url, "--digest", PLEX_DIGEST, "--digest", LANE_DIGEST]
+        assert main(argv) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert list(result) == [PLEX_DIGEST, LANE_DIGEST]
+        assert result[PLEX_DIGEST]["qc_user"] == 0
+
+    @m.it("Rejects options that only apply to a run, given with digests")
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            ["--id-run", "1"],
+            ["--position", "1"],
+            ["--include-subsets"],
+            ["--include-indexed-lanes"],
+        ],
+    )
+    def test_main_digests_run_options(self, extra, capsys):
+        with pytest.raises(SystemExit):
+            main(["--db-url", "mysql+pymysql://", "--digest", PLEX_DIGEST, *extra])
+        assert "--id-run" in capsys.readouterr().err
+
+    @m.it("Requires either a run or a digest on the command line")
+    def test_main_no_target(self, capsys):
+        with pytest.raises(SystemExit):
+            main(["--db-url", "mysql+pymysql://"])
+        assert "--id-run" in capsys.readouterr().err
 
     @m.it("Prints outcomes as JSON from the command line")
     def test_main(self, loaded_engine, capsys):
